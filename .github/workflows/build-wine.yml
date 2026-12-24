@@ -24,7 +24,8 @@ permissions:
 
 env:
   # GameNative's upstream Wine fork (with Android/Bionic patches)
-  WINE_REPO: TouseefX/wine
+  # WINE_REPO: TouseefX/wine
+  WINE_REPO: GameNative/wine
   # Toolchain versions
   NDK_VERSION: '27.3.13750724'
   LLVM_MINGW_VERSION: '20250920'
@@ -120,6 +121,12 @@ jobs:
         run: |
           git clone --depth=1 --branch "${WINE_BRANCH}" \
             "https://github.com/${WINE_REPO}.git" wine-src
+            - name: Apply SoftDenchi patch
+        working-directory: wine-src
+        run: |
+          curl -fL https://raw.githubusercontent.com/fitudao3788/wine-patches/wine-11.0/patch/softdenchi-fixes.patch -o /tmp/fix.patch
+          git apply --check /tmp/fix.patch
+          git apply /tmp/fix.patch
 
       # ── Termux sysroot ──────────────────────────────────────────────────
       - name: Download termuxfs
