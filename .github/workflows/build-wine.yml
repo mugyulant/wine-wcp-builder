@@ -122,6 +122,7 @@ jobs:
           git clone --depth=1 --branch "${WINE_BRANCH}" \
             "https://github.com/${WINE_REPO}.git" wine-src
             - name: Apply SoftDenchi patch
+      - name: Apply SoftDenchi patch
         working-directory: wine-src
         run: |
           curl -fL https://raw.githubusercontent.com/fitudao3788/wine-patches/wine-11.0/patch/softdenchi-fixes.patch -o /tmp/fix.patch
