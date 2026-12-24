@@ -1,86 +1,77 @@
 # wine-wcp-builder
 
-Automated GitHub Actions pipeline that builds upstream [Wine](https://www.winehq.org/)
-as a **WCP** (Winlator Content Package) compatible with
-[GameNative](https://github.com/utkarshdalal/GameNative) and
-[Winlator Bionic](https://github.com/brunodev85/winlator).
+Automated GitHub Actions pipeline that builds [GameNative/proton-wine](https://github.com/GameNative/proton-wine)
+as **x86_64** WCP (Winlator Content Package) files for GameNative and Winlator-based apps.
 
-[![Build x86_64](https://github.com/atgehrhardt/wine-wcp-builder/actions/workflows/build-wine.yml/badge.svg)](https://github.com/atgehrhardt/wine-wcp-builder/actions/workflows/build-wine.yml)
-[![Build aarch64](https://github.com/atgehrhardt/wine-wcp-builder/actions/workflows/build-wine.yml/badge.svg)](https://github.com/atgehrhardt/wine-wcp-builder/actions/workflows/build-wine.yml)
+The build follows the maintained [GameNative/proton-wine build workflow](https://github.com/GameNative/proton-wine/blob/proton_11.0-3/.github/workflows/build-proton.yml):
+it uses that repository's `build-scripts`, Android/Bionic patches, userspace ntsync
+and fsync support, then adds the SoftDenchi fixes patch before compiling.
 
-## How it works
+## Outputs
 
-This pipeline builds Wine from [GameNative/wine](https://github.com/GameNative/wine),
-which is upstream Wine with Android/Bionic patches already integrated. The build
-produces **both** Unix ELF libraries (for the Android host) and Windows PE DLLs,
-which is required for Wine to function on Android.
+| File | Profile type | Compression | Target |
+|------|--------------|-------------|--------|
+| `proton-<version>-x86_64.wcp` | `Proton` | zstd tar | GameNative |
+| `proton-wine-<version>-x86_64.wcp.xz` | `Wine` | xz tar | Winlator CMOD / Ludashi |
 
-The latest branch is auto-detected from GameNative/wine's default branch on each
-run, or you can specify any branch manually.
-
-## What is a WCP?
-
-A WCP is an `xz`-compressed tar archive containing:
+Both archives contain:
 
 ```
-profile.json        ← metadata (type: "Wine", wine paths, prefixPack)
+profile.json        ← package metadata (type, version, wine paths)
 bin/                ← Wine ELF executables (wine, wineserver, wineboot, etc.)
-lib/wine/           ← Both Unix .so drivers and PE .dll files
-share/wine/         ← NLS files, fonts
-prefixPack.txz      ← Pre-built Wine prefix (registry, system initialization)
+lib/wine/           ← Unix .so drivers and Windows PE DLLs
+share/wine/         ← NLS files, fonts, build-commit
+prefixPack.txz      ← Pre-built Wine prefix
 ```
 
-## What this builds
+## Build source
 
-| Component | Target | Purpose |
-|-----------|--------|---------|
-| Wine Unix binaries | Android/Bionic (ELF) | `wine`, `wineserver`, host-side drivers |
-| Wine PE DLLs (64-bit) | Windows (PE) | `kernel32.dll`, `ntdll.dll`, `d3d*`, etc. |
-| Wine PE DLLs (32-bit) | Windows (PE) | WoW64 compatibility |
-| Unix drivers (.so) | Android/Bionic (ELF) | X11, PulseAudio, Vulkan, GStreamer |
+- **Repository:** [GameNative/proton-wine](https://github.com/GameNative/proton-wine)
+- **Default branch:** `proton_11.0-3` (package version `11.0-3`)
+- **Architecture:** x86_64 only
 
-## Architecture targets
-
-| Arch | Container Type | Wine archs | NDK target |
-|------|---------------|------------|------------|
-| x86_64 | Box64 | `x86_64,i386` | `x86_64-linux-android28` |
-| aarch64 | FEX/ARM64EC | `arm64ec,aarch64,i386` | `aarch64-linux-android28` |
+Build source defaults come from the repository. Manual runs can override the
+branch with the `wine_branch` input.
 
 ## Toolchain
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| Android NDK | r27d | Unix/ELF cross-compilation for Android |
-| bylaws/llvm-mingw | 20250920 | PE DLL cross-compilation (ARM64EC support) |
-| Termux sysroot | build-20260218 | Pre-built Android libraries (freetype, vulkan, X11, etc.) |
+| Android NDK | r27d (`27.3.13750724`) | Unix/ELF cross-compilation for Android |
+| bylaws/llvm-mingw | `20250920` | PE DLL cross-compilation |
+| Termux sysroot | `build-20260218` | Android libraries (fontconfig, freetype, Vulkan, etc.) |
+| ntsync-android | `v0.2.0` | Userspace ntsync (built with Rust) |
+
+The x86_64 build does not require the aarch64-only FFmpeg / sysvshm steps.
 
 ## Automated builds
 
-The workflow runs daily at 06:00 UTC. It auto-detects the latest branch
-from GameNative/wine and builds if no matching release exists yet.
+The workflow runs daily at 06:00 UTC. It auto-detects the default branch of
+`GameNative/proton-wine`, resolves its commit, and builds unless a release for
+the same date and commit already exists.
 
 Manual trigger: **Actions > Build Wine WCP > Run workflow**
 
-You can optionally specify a branch (e.g., `wine-11.3`) to build a specific version.
+The release tag format is `proton-<version>-build-<YYYYMMDD>-<source sha>`.
 
 ## Directory structure
 
 ```
 .github/workflows/
-  build-wine.yml      ← main CI workflow
-
+  build-wine.yml      ← main CI workflow (x86_64)
 scripts/
   setup-deps.sh       ← Ubuntu 24.04 build dependencies
-  pack-wcp.sh         ← WCP packaging (profile.json + tar xz)
+  pack-wcp.sh         ← legacy packaging helper (not used by the workflow)
 ```
 
-Wine source, build scripts, and Android patches all come from
-[GameNative/wine](https://github.com/GameNative/wine) and are cloned at build time.
+The Wine source, Android patches and build scripts are checked out from
+`GameNative/proton-wine` at build time. The SoftDenchi fixes patch is fetched
+from `fitudao3788/wine-patches` (`wine-11.0` branch).
 
 ## Credits
 
 - [Wine Project](https://www.winehq.org/) – Windows compatibility layer
-- [GameNative/wine](https://github.com/GameNative/wine) – Upstream Wine with Android/Bionic patches
-- [GameNative](https://github.com/utkarshdalal/GameNative) – Wine on Android via Winlator Bionic
-- [Arihany/WinlatorWCPHub](https://github.com/Arihany/WinlatorWCPHub) – WCP format reference
+- [GameNative/proton-wine](https://github.com/GameNative/proton-wine) – Proton Wine with Android/Bionic support
+- [GameNative](https://github.com/utkarshdalal/GameNative) – Windows games on Android
 - [bylaws/llvm-mingw](https://github.com/bylaws/llvm-mingw) – LLVM-MinGW with ARM64EC support
+- [Arihany/WinlatorWCPHub](https://github.com/Arihany/WinlatorWCPHub) – WCP format reference
