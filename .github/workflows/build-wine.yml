@@ -6,27 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       wine_branch:
-        description: 'Wine branch (e.g., "wine-11.3"). Leave blank to auto-detect latest.'
+        description: 'GameNative/proton-wine branch (e.g., "proton_11.0-3"). Leave blank to auto-detect the default branch.'
         required: false
-        default: 'wine-11.3'
-      arch:
-        description: 'Architecture to build'
-        required: false
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - x86_64
-          - aarch64
+        default: 'proton_11.0-3'
 
 permissions:
   contents: write
 
 env:
-  # GameNative's upstream Wine fork (with Android/Bionic patches)
-  # WINE_REPO: TouseefX/wine
-  WINE_REPO: GameNative/wine
-  # Toolchain versions
+  # GameNative's actively maintained Proton Wine fork (Android/Bionic support).
+  WINE_REPO: GameNative/proton-wine
+  # Toolchain versions (aligned with GameNative/proton-wine's build workflow)
   NDK_VERSION: '27.3.13750724'
   LLVM_MINGW_VERSION: '20250920'
   LLVM_MINGW_REPO: bylaws/llvm-mingw
@@ -35,10 +25,15 @@ env:
   TERMUXFS_TAG: build-20260218
   # Wine prefix files
   PREFIX_REPO: GameNative/bionic-prefix-files
+  # Userspace ntsync (statically linked into ntdll / wineserver)
+  NTSYNC_REPO: GameNative/ntsync-android
+  NTSYNC_REF: v0.2.0
+  # SoftDenchi fixes (applied on top of the proton-wine tree)
+  SOFTDENCHI_PATCH_URL: https://raw.githubusercontent.com/fitudao3788/wine-patches/wine-11.0/patch/softdenchi-fixes.patch
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
-  # 1. Detect latest Wine version and check if we need to build
+  # 1. Detect the proton-wine version and check if we need to build
   # ─────────────────────────────────────────────────────────────────────────
   check:
     runs-on: ubuntu-24.04
@@ -49,29 +44,29 @@ jobs:
       wine_version: ${{ steps.check.outputs.wine_version }}
       release_tag: ${{ steps.check.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v4
-
       - name: Detect Wine version and check for existing release
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_WINE_BRANCH: ${{ github.event.inputs.wine_branch || '' }}
         run: |
           set -euo pipefail
 
-          if [ -n "${{ github.event.inputs.wine_branch || '' }}" ]; then
-            WINE_BRANCH="${{ github.event.inputs.wine_branch }}"
+          if [ -n "${INPUT_WINE_BRANCH}" ]; then
+            WINE_BRANCH="${INPUT_WINE_BRANCH}"
           else
-            # Auto-detect: use the default branch of GameNative/wine
+            # Auto-detect: use the default branch of GameNative/proton-wine
             WINE_BRANCH=$(gh api "repos/${WINE_REPO}" --jq '.default_branch')
             echo "Auto-detected default branch: ${WINE_BRANCH}"
           fi
 
-          # Extract version number (e.g., "11.3" from "wine-11.3")
+          # Extract version number (e.g., "11.0-3" from "proton_11.0-3")
           WINE_VERSION="${WINE_BRANCH#wine-}"
+          WINE_VERSION="${WINE_VERSION#proton_}"
 
           WINE_SHA=$(gh api "repos/${WINE_REPO}/commits/${WINE_BRANCH}" --jq '.sha[:8]')
           DATE=$(date +%Y%m%d)
-          RELEASE_TAG="wine-${WINE_VERSION}-build-${DATE}-${WINE_SHA}"
+          RELEASE_TAG="proton-${WINE_VERSION}-build-${DATE}-${WINE_SHA}"
 
           echo "wine_branch=${WINE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "wine_version=${WINE_VERSION}" >> "$GITHUB_OUTPUT"
@@ -80,24 +75,20 @@ jobs:
 
           if gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
             echo "should_build=false" >> "$GITHUB_OUTPUT"
-            echo "Release ${RELEASE_TAG} already exists – skipping."
+            echo "Release ${RELEASE_TAG} already exists - skipping."
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "Will build: Wine ${WINE_VERSION} (branch ${WINE_BRANCH}, sha ${WINE_SHA})"
+            echo "Will build: Proton Wine ${WINE_VERSION} (branch ${WINE_BRANCH}, sha ${WINE_SHA})"
           fi
 
   # ─────────────────────────────────────────────────────────────────────────
-  # 2. Build Wine for each architecture
+  # 2. Build Wine for x86_64 (Box64 containers)
   # ─────────────────────────────────────────────────────────────────────────
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      matrix:
-        arch: ${{ github.event.inputs.arch == 'x86_64' && fromJson('["x86_64"]') || github.event.inputs.arch == 'aarch64' && fromJson('["aarch64"]') || fromJson('["x86_64", "aarch64"]') }}
-      fail-fast: false
+    timeout-minutes: 360
 
     env:
       WINE_SHA: ${{ needs.check.outputs.wine_sha }}
@@ -106,36 +97,32 @@ jobs:
       RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
 
     steps:
-      - uses: actions/checkout@v4
-
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
           df -h
 
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout proton-wine source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WINE_REPO }}
+          ref: ${{ needs.check.outputs.wine_branch }}
+          path: wine-src
+          submodules: recursive
+
       - name: Install build dependencies
         run: sudo bash scripts/setup-deps.sh
-
-      # ── Clone Wine source ──────────────────────────────────────────────
-      - name: Clone Wine
-        run: |
-          git clone --depth=1 --branch "${WINE_BRANCH}" \
-            "https://github.com/${WINE_REPO}.git" wine-src
-
-      - name: Apply SoftDenchi patch
-        working-directory: wine-src
-        run: |
-          curl -fL https://raw.githubusercontent.com/fitudao3788/wine-patches/wine-11.0/patch/softdenchi-fixes.patch -o /tmp/fix.patch
-          git apply --check /tmp/fix.patch
-          git apply /tmp/fix.patch
 
       # ── Termux sysroot ──────────────────────────────────────────────────
       - name: Download termuxfs
         run: |
-          mkdir -p "$HOME/termuxfs/${{ matrix.arch }}"
-          cd "$HOME/termuxfs/${{ matrix.arch }}"
-          wget -q "https://github.com/${TERMUXFS_REPO}/releases/download/${TERMUXFS_TAG}/termuxfs-${{ matrix.arch }}.tar"
-          tar -xf "termuxfs-${{ matrix.arch }}.tar"
+          mkdir -p "$HOME/termuxfs/x86_64"
+          cd "$HOME/termuxfs/x86_64"
+          wget -q "https://github.com/${TERMUXFS_REPO}/releases/download/${TERMUXFS_TAG}/termuxfs-x86_64.tar"
+          tar -xf termuxfs-x86_64.tar
 
       # ── Android NDK ────────────────────────────────────────────────────
       - name: Cache Android NDK
@@ -170,7 +157,28 @@ jobs:
           wget -q "https://github.com/${LLVM_MINGW_REPO}/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
           tar -xf "llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
 
-      # ── Build Wine ──────────────────────────────────────────────────────
+      # ── Userspace ntsync (statically linked into ntdll / wineserver) ────
+      - name: Checkout ntsync-android
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NTSYNC_REPO }}
+          ref: ${{ env.NTSYNC_REF }}
+          path: ntsync-android
+
+      - name: Setup Rust for ntsync-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-proton-${{ needs.check.outputs.wine_version }}-x86_64-${{ github.sha }}
+          restore-keys: |
+            ccache-proton-${{ needs.check.outputs.wine_version }}-x86_64-
+
+      # ── Wine tools (native build) ───────────────────────────────────────
       - name: Run autogen
         working-directory: wine-src
         run: bash autogen.sh
@@ -180,59 +188,108 @@ jobs:
         uses: actions/cache@v4
         with:
           path: wine-src/wine-tools
-          key: wine-tools-${{ needs.check.outputs.wine_branch }}-${{ hashFiles('wine-src/configure.ac', 'wine-src/configure') }}
+          key: wine-tools-${{ needs.check.outputs.wine_branch }}-${{ hashFiles('wine-src/configure.ac', 'wine-src/configure', 'wine-src/tools/**', 'wine-src/android/patches/tools/**', 'wine-src/build-scripts/build-step0.sh') }}
 
       - name: Build wine-tools
         if: steps.cache-wine-tools.outputs.cache-hit != 'true'
         working-directory: wine-src
-        run: |
-          mkdir -p wine-tools && cd wine-tools
-          ../configure --without-x --without-gstreamer --without-vulkan --without-wayland
-          make -j$(nproc) __tooldeps__ nls/all
+        run: bash -e build-scripts/build-step0.sh
 
-      - name: Build sysvshm library
-        if: matrix.arch == 'aarch64'
+      - name: Build ntsync-android
         working-directory: wine-src
+        env:
+          NTSYNC_ANDROID_DIR: ${{ github.workspace }}/ntsync-android
         run: |
-          bash build-scripts/build-step-arm64ec.sh --build-sysvshm
+          bash -e build-scripts/build-step-x86_64.sh --build-ntsync-android
+          test -f "$HOME/termuxfs/x86_64/data/data/com.termux/files/usr/lib/libntsync_android.a"
 
+      # ── Build Wine ──────────────────────────────────────────────────────
       - name: Configure Wine
         working-directory: wine-src
+        run: bash -e build-scripts/build-step-x86_64.sh --configure
+
+      - name: Apply SoftDenchi patch
+        working-directory: wine-src
         run: |
-          bash build-scripts/build-step-${{ matrix.arch == 'aarch64' && 'arm64ec' || 'x86_64' }}.sh --configure
+          curl -fL "${SOFTDENCHI_PATCH_URL}" -o /tmp/softdenchi-fixes.patch
+          git apply --check /tmp/softdenchi-fixes.patch
+          git apply /tmp/softdenchi-fixes.patch
 
       - name: Build Wine
         working-directory: wine-src
-        run: |
-          bash build-scripts/build-step-${{ matrix.arch == 'aarch64' && 'arm64ec' || 'x86_64' }}.sh --build
+        run: bash -e build-scripts/build-step-x86_64.sh --build
 
       - name: Install Wine
         working-directory: wine-src
-        run: |
-          bash build-scripts/build-step-${{ matrix.arch == 'aarch64' && 'arm64ec' || 'x86_64' }}.sh --install
+        run: bash -e build-scripts/build-step-x86_64.sh --install
 
       # ── Package WCP ─────────────────────────────────────────────────────
       - name: Download prefixPack
         run: |
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-x86_64.txz" \
-              -O prefixPack.txz
-          else
-            wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-arm64ec.txz" \
-              -O prefixPack.txz
-          fi
+          wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-x86_64-11.txz" \
+            -O prefixPack.txz
 
       - name: Package WCP
         env:
-          WINE_VERSION: ${{ needs.check.outputs.wine_version }}
+          VERSION: ${{ needs.check.outputs.wine_version }}
         run: |
-          bash scripts/pack-wcp.sh "${{ matrix.arch }}"
+          set -euo pipefail
+          OUTPUT_DIR="$HOME/compiled-files-x86_64"
+          ARCH_NAME="x86_64"
+          PROTON_WCP="proton-${VERSION}-${ARCH_NAME}.wcp"
+          WINE_WCP="proton-wine-${VERSION}-${ARCH_NAME}.wcp.xz"
+
+          cd "$OUTPUT_DIR"
+          cp "$GITHUB_WORKSPACE/prefixPack.txz" ./prefixPack.txz
+
+          # Record the proton-wine commit this package was built from.
+          git -C "$GITHUB_WORKSPACE/wine-src" rev-parse HEAD > share/wine/build-commit
+
+          # Proton WCP (zstd) for GameNative
+          cat > profile.json <<EOF
+          {
+            "type": "Proton",
+            "versionName": "${VERSION}-${ARCH_NAME}",
+            "versionCode": 1,
+            "description": "Proton ${VERSION} ${ARCH_NAME} (bionic) - stock Valve + userspace ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+          tar -I 'zstd -T0 -19' -cf "$PROTON_WCP" bin lib share prefixPack.txz profile.json
+          mv "$PROTON_WCP" "$GITHUB_WORKSPACE/"
+
+          # Wine WCP (xz) for Winlator CMOD / Ludashi
+          cat > profile.json <<EOF
+          {
+            "type": "Wine",
+            "versionName": "${VERSION}-${ARCH_NAME}",
+            "versionCode": 0,
+            "description": "Proton ${VERSION} ${ARCH_NAME} (bionic) - stock Valve + userspace ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+          tar cJf "$WINE_WCP" bin lib share prefixPack.txz profile.json
+          mv "$WINE_WCP" "$GITHUB_WORKSPACE/"
+
+          ls -lh "$GITHUB_WORKSPACE"/*.wcp "$GITHUB_WORKSPACE"/*.wcp.xz
 
       - name: Upload WCP artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: wcp-${{ matrix.arch }}
-          path: output/*.wcp*
+          name: wcp-x86_64
+          path: |
+            proton-*.wcp
+            proton-*.wcp.xz
           retention-days: 30
 
   # ─────────────────────────────────────────────────────────────────────────
@@ -241,7 +298,7 @@ jobs:
   release:
     needs: [check, build]
     runs-on: ubuntu-24.04
-    if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.build.result == 'success'
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -256,30 +313,29 @@ jobs:
           ls -lah release/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check.outputs.release_tag }}
-          name: "Wine ${{ needs.check.outputs.wine_version }} (${{ needs.check.outputs.release_tag }})"
+          name: "Proton Wine ${{ needs.check.outputs.wine_version }} (${{ needs.check.outputs.release_tag }})"
           files: release/*
           draft: false
           prerelease: false
           body: |
-            ## Wine WCP for GameNative / Winlator
+            ## Wine WCP for GameNative / Winlator (x86_64)
 
-            Based on [GameNative/wine](https://github.com/GameNative/wine) Wine ${{ needs.check.outputs.wine_version }}
-            (upstream Wine with Android/Bionic patches)
+            Based on [GameNative/proton-wine](https://github.com/GameNative/proton-wine)
+            (Proton Wine with Android/Bionic support, userspace ntsync and fsync)
+            plus the SoftDenchi fixes patch.
 
+            **Source branch:** `${{ needs.check.outputs.wine_branch }}`
             **Source commit:** `${{ needs.check.outputs.wine_sha }}`
-            **Branch:** `${{ needs.check.outputs.wine_branch }}`
 
             ### WCP Files
-            **Wine type (GameNative):**
-            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp` - x86_64 (Box64 containers)
-            - `wine-${{ needs.check.outputs.wine_version }}-arm64ec.wcp` - ARM64EC (FEX containers)
+            **For GameNative (Proton Wine):**
+            - `proton-${{ needs.check.outputs.wine_version }}-x86_64.wcp`
 
-            **Wine type (Winlator CMOD / Ludashi):**
-            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp.xz`
-            - `wine-${{ needs.check.outputs.wine_version }}-arm64ec.wcp.xz`
+            **For Winlator CMOD / Ludashi:**
+            - `proton-wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp.xz`
 
             ### How to install
             Download the `.wcp` and install via the app's WCP manager.

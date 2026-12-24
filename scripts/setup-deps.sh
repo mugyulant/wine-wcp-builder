@@ -20,6 +20,8 @@ apt-get install -y --no-install-recommends \
   automake \
   libtool \
   pkg-config \
+  ccache \
+  zstd \
   mingw-w64 \
   gcc-multilib \
   g++-multilib \
