@@ -82,7 +82,7 @@ jobs:
           fi
 
   # ─────────────────────────────────────────────────────────────────────────
-  # 2. Build Wine for x86_64 (Box64 containers)
+  # 2. Build patched Wine for x86_64 (Box64 containers)
   # ─────────────────────────────────────────────────────────────────────────
   build:
     needs: check
@@ -293,12 +293,216 @@ jobs:
           retention-days: 30
 
   # ─────────────────────────────────────────────────────────────────────────
+  # 2b. Build patched Wine for arm64ec (GameNative on ARM64)
+  #     Follows GameNative/proton-wine's build-step-arm64ec.sh. The custom
+  #     numeric subversion (11.0-3.1) installs beside stock 11.0-3-arm64ec.
+  # ─────────────────────────────────────────────────────────────────────────
+  build-arm64ec:
+    needs: check
+    if: needs.check.outputs.should_build == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      WINE_SHA: ${{ needs.check.outputs.wine_sha }}
+      WINE_BRANCH: ${{ needs.check.outputs.wine_branch }}
+      WINE_VERSION: ${{ needs.check.outputs.wine_version }}
+      RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+      PATCHED_VERSION: ${{ needs.check.outputs.wine_version }}.1
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout proton-wine source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WINE_REPO }}
+          ref: ${{ needs.check.outputs.wine_branch }}
+          path: wine-src
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: sudo bash scripts/setup-deps.sh
+
+      # ── Termux sysroot (aarch64) ──────────────────────────────────────────
+      - name: Download termuxfs
+        run: |
+          mkdir -p "$HOME/termuxfs/aarch64"
+          cd "$HOME/termuxfs/aarch64"
+          wget -q "https://github.com/${TERMUXFS_REPO}/releases/download/${TERMUXFS_TAG}/termuxfs-aarch64.tar"
+          tar -xf termuxfs-aarch64.tar
+
+      # ── Android NDK ─────────────────────────────────────────────────────
+      - name: Cache Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/Android/Sdk/ndk/${{ env.NDK_VERSION }}
+          key: android-ndk-r27d
+
+      - name: Setup Android NDK
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/Android/Sdk/ndk"
+          cd "$HOME/Android/Sdk/ndk"
+          wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
+          unzip -q android-ndk-r27d-linux.zip
+          mv android-ndk-r27d "${{ env.NDK_VERSION }}"
+
+      # ── LLVM MinGW (bylaws fork) ────────────────────────────────────────
+      - name: Cache LLVM MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-ucrt-ubuntu-22.04-x86_64
+          key: bylaws-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+
+      - name: Setup LLVM MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/toolchains"
+          cd "$HOME/toolchains"
+          wget -q "https://github.com/${LLVM_MINGW_REPO}/releases/download/${LLVM_MINGW_VERSION}/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          tar -xf "llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+
+      # ── Userspace ntsync (statically linked into ntdll / wineserver) ────
+      - name: Checkout ntsync-android
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NTSYNC_REPO }}
+          ref: ${{ env.NTSYNC_REF }}
+          path: ntsync-android
+
+      - name: Setup Rust for ntsync-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-proton-${{ needs.check.outputs.wine_version }}-arm64ec-${{ github.sha }}
+          restore-keys: |
+            ccache-proton-${{ needs.check.outputs.wine_version }}-arm64ec-
+
+      # ── Wine tools (native build) ───────────────────────────────────────
+      - name: Run autogen
+        working-directory: wine-src
+        run: bash autogen.sh
+
+      - name: Cache wine-tools
+        id: cache-wine-tools
+        uses: actions/cache@v4
+        with:
+          path: wine-src/wine-tools
+          key: wine-tools-${{ needs.check.outputs.wine_branch }}-${{ hashFiles('wine-src/configure.ac', 'wine-src/configure', 'wine-src/tools/**', 'wine-src/android/patches/tools/**', 'wine-src/build-scripts/build-step0.sh') }}
+
+      - name: Build wine-tools
+        if: steps.cache-wine-tools.outputs.cache-hit != 'true'
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step0.sh
+
+      # ── arm64ec-only dependencies (upstream build-proton.yml order) ─────
+      - name: Build sysvshm library
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step-arm64ec.sh --build-sysvshm
+
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-7.1.1-aarch64
+          key: ffmpeg-7.1.1-aarch64-1
+
+      - name: Build FFmpeg
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step-arm64ec.sh --build-ffmpeg
+
+      - name: Build ntsync-android
+        working-directory: wine-src
+        env:
+          NTSYNC_ANDROID_DIR: ${{ github.workspace }}/ntsync-android
+        run: bash -e build-scripts/build-step-arm64ec.sh --build-ntsync-android
+
+      # ── Build Wine ──────────────────────────────────────────────────────
+      - name: Configure Wine
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step-arm64ec.sh --configure
+
+      - name: Apply SoftDenchi patch
+        working-directory: wine-src
+        run: |
+          curl -fL "${SOFTDENCHI_PATCH_URL}" -o /tmp/softdenchi-fixes.patch
+          git apply --check /tmp/softdenchi-fixes.patch
+          git apply /tmp/softdenchi-fixes.patch
+
+      - name: Build Wine
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step-arm64ec.sh --build
+
+      - name: Install Wine
+        working-directory: wine-src
+        run: bash -e build-scripts/build-step-arm64ec.sh --install
+
+      # ── Package arm64ec Proton WCP ──────────────────────────────────────
+      - name: Download prefixPack
+        run: |
+          wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-arm64ec-11.txz" \
+            -O prefixPack.txz
+
+      - name: Package WCP
+        env:
+          VERSION: ${{ env.PATCHED_VERSION }}
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="$HOME/compiled-files-aarch64"
+          ARCH_NAME="arm64ec"
+          PROTON_WCP="proton-${VERSION}-${ARCH_NAME}.wcp"
+
+          cd "$OUTPUT_DIR"
+          cp "$GITHUB_WORKSPACE/prefixPack.txz" ./prefixPack.txz
+
+          # Record the proton-wine commit this package was built from.
+          git -C "$GITHUB_WORKSPACE/wine-src" rev-parse HEAD > share/wine/build-commit
+
+          cat > profile.json <<EOF
+          {
+            "type": "Proton",
+            "versionName": "${VERSION}-${ARCH_NAME}",
+            "versionCode": 3,
+            "description": "Proton ${VERSION} ${ARCH_NAME} (bionic) + SoftDenchi fixes (crypt32, imagehlp, msi). SDK 28 + 16KB pages. Installs beside stock Proton 11.0-3.",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+          tar -I 'zstd -T0 -19' -cf "$PROTON_WCP" bin lib share prefixPack.txz profile.json
+          mv "$PROTON_WCP" "$GITHUB_WORKSPACE/"
+          ls -lh "$GITHUB_WORKSPACE"/*.wcp
+
+      - name: Upload arm64ec WCP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wcp-arm64ec
+          path: proton-*.wcp
+          retention-days: 30
+
+  # ─────────────────────────────────────────────────────────────────────────
   # 3. Create GitHub Release
   # ─────────────────────────────────────────────────────────────────────────
   release:
-    needs: [check, build]
+    needs: [check, build, build-arm64ec]
     runs-on: ubuntu-24.04
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.build.result == 'success'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.build.result == 'success' && needs.build-arm64ec.result == 'success'
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -321,17 +525,20 @@ jobs:
           draft: false
           prerelease: false
           body: |
-            ## Wine WCP for GameNative / Winlator (x86_64)
+            ## Wine WCP for GameNative / Winlator (x86_64 + SoftDenchi-patched arm64ec)
 
             Based on [GameNative/proton-wine](https://github.com/GameNative/proton-wine)
             (Proton Wine with Android/Bionic support, userspace ntsync and fsync)
-            plus the SoftDenchi fixes patch.
+            plus the SoftDenchi fixes patch (crypt32, imagehlp, msi).
 
             **Source branch:** `${{ needs.check.outputs.wine_branch }}`
             **Source commit:** `${{ needs.check.outputs.wine_sha }}`
 
             ### WCP Files
-            **For GameNative (Proton Wine):**
+            **For GameNative on ARM64 (SoftDenchi-patched, custom subversion 3.1):**
+            - `proton-${{ needs.check.outputs.wine_version }}.1-arm64ec.wcp`
+
+            **For GameNative on x86_64 (Proton Wine):**
             - `proton-${{ needs.check.outputs.wine_version }}-x86_64.wcp`
 
             **For Winlator CMOD / Ludashi:**
@@ -339,6 +546,9 @@ jobs:
 
             ### How to install
             Download the `.wcp` and install via the app's WCP manager.
+            The arm64ec package uses version `11.0-3.1` so it installs alongside
+            the stock `11.0-3-arm64ec` runtime. Select the `11.0-3.1` Proton
+            for the game's container after importing it.
 
             > Built automatically by [wine-wcp-builder](https://github.com/${{ github.repository }})
         env:
